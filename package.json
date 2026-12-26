@@ -1,0 +1,1 @@
+{"dependencies":{"@supabase/supabase-js":"^2.45.0","express":"^4.19.2"},"description":"SKY SMM Admin Panel — owner-only control panel for Akash SMM Panel","engines":{"node":">=18"},"main":"server.js","name":"akash-smm-admin","scripts":{"check":"node --check server.js","start":"node server.js"},"version":"1.0.0"}
