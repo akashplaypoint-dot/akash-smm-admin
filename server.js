@@ -42,7 +42,41 @@ app.use(express.json({ limit: '64kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const round2 = (n) => Math.round(n * 100) / 100;
-const sellRateBdt = (rateUsd) => round2(parseFloat(rateUsd) * (1 + MARKUP_PERCENT / 100) * USD_BDT_RATE);
+// ---- DB-backed settings + overrides (shared with public site, settings.sql) ----
+const ENV_SETTINGS = {
+  markup_percent: MARKUP_PERCENT, usd_bdt_rate: USD_BDT_RATE,
+  bkash_number: BKASH_NUMBER, min_deposit: parseFloat(process.env.MIN_DEPOSIT || '10'),
+};
+let settingsCache = { at: 0, data: null };
+async function getSettings(force) {
+  if (!force && settingsCache.data && Date.now() - settingsCache.at < 30 * 1000) return settingsCache.data;
+  const data = { ...ENV_SETTINGS, overrides: {}, source: 'env', db_ready: false };
+  if (db) {
+    try {
+      const [setRes, ovRes] = await Promise.all([
+        db.from('smm_settings').select('key,value'),
+        db.from('smm_service_overrides').select('*'),
+      ]);
+      if (!setRes.error && Array.isArray(setRes.data)) {
+        for (const row of setRes.data) {
+          if (row.key in ENV_SETTINGS && row.value !== null && row.value !== '') data[row.key] = row.value;
+        }
+        data.source = 'db'; data.db_ready = true;
+      }
+      if (!ovRes.error && Array.isArray(ovRes.data)) {
+        for (const o of ovRes.data) data.overrides[String(o.service_id)] = o;
+      }
+    } catch (_) { /* settings.sql not run yet -> env fallback */ }
+  }
+  data.markup_percent = parseFloat(data.markup_percent) || 0;
+  data.usd_bdt_rate = parseFloat(data.usd_bdt_rate) || USD_BDT_RATE;
+  data.min_deposit = parseFloat(data.min_deposit) || 10;
+  data.bkash_number = String(data.bkash_number || BKASH_NUMBER);
+  settingsCache = { at: Date.now(), data };
+  return data;
+}
+const sellRateBdt = (rateUsd, st) =>
+  round2(parseFloat(rateUsd) * (1 + st.markup_percent / 100) * st.usd_bdt_rate);
 
 async function upstream(params) {
   if (!BDSMM_API_KEY) {
@@ -285,16 +319,79 @@ app.get('/api/admin/services', requireAdmin, async (req, res) => {
           type: s.type || 'Default', min: parseInt(s.min, 10) || 1, max: parseInt(s.max, 10) || 0,
           refill: !!s.refill, cancel: !!s.cancel,
           rate_usd_per_1000: parseFloat(s.rate),
-          rate_bdt_per_1000: sellRateBdt(s.rate),
         })),
       };
     }
+    const st = await getSettings(true);
+    const all = servicesCache.list.map((s) => {
+      const o = st.overrides[String(s.service)];
+      const auto = sellRateBdt(s.rate_usd_per_1000, st);
+      const hasOverride = !!(o && o.price_bdt_per_1000 !== null && o.price_bdt_per_1000 !== undefined);
+      return {
+        ...s,
+        auto_rate_bdt_per_1000: auto,
+        rate_bdt_per_1000: hasOverride ? round2(parseFloat(o.price_bdt_per_1000)) : auto,
+        price_override: hasOverride ? round2(parseFloat(o.price_bdt_per_1000)) : null,
+        enabled: !o || o.enabled !== false,
+        custom_name: (o && o.custom_name) || '',
+        display_name: (o && o.custom_name) ? o.custom_name : s.name,
+      };
+    });
     const q = String(req.query.q || '').trim().toLowerCase();
     const list = q
-      ? servicesCache.list.filter((s) => (s.name + ' ' + s.category + ' ' + s.service).toLowerCase().includes(q))
-      : servicesCache.list;
-    res.json({ count: list.length, total: servicesCache.list.length, services: list.slice(0, 500) });
+      ? all.filter((s) => (s.name + ' ' + s.display_name + ' ' + s.category + ' ' + s.service).toLowerCase().includes(q))
+      : all;
+    res.json({
+      count: list.length, total: all.length, services: list.slice(0, 500),
+      markup_percent: st.markup_percent, usd_bdt_rate: st.usd_bdt_rate, db_ready: st.db_ready,
+    });
   } catch (err) { res.status(err.code === 'NO_API_KEY' ? 503 : 502).json({ error: err.message }); }
+});
+
+// Edit one service: price per 1000 (BDT), enable/disable, custom name.
+// price_bdt_per_1000: null = reset to auto price (markup-based).
+app.post('/api/admin/services/:id/override', requireAdmin, async (req, res) => {
+  try {
+    const serviceId = String(req.params.id).trim();
+    if (!serviceId) return res.status(400).json({ error: 'Service ID দাও' });
+    const st = await getSettings(true);
+    if (!st.db_ready) return res.status(503).json({ error: 'আগে Supabase-এ settings.sql চালাও' });
+    const existing = st.overrides[serviceId] || {};
+    const row = {
+      service_id: serviceId,
+      price_bdt_per_1000: existing.price_bdt_per_1000 ?? null,
+      enabled: existing.enabled !== false,
+      custom_name: existing.custom_name || null,
+      updated_at: new Date().toISOString(),
+    };
+    if ('price_bdt_per_1000' in req.body) {
+      const v = req.body.price_bdt_per_1000;
+      if (v === null || v === '') row.price_bdt_per_1000 = null;
+      else {
+        const n = round2(parseFloat(v));
+        if (Number.isNaN(n) || n < 0) return res.status(400).json({ error: 'দাম ০ বা তার বেশি হতে হবে (৳/1000)' });
+        row.price_bdt_per_1000 = n;
+      }
+    }
+    if ('enabled' in req.body) row.enabled = !!req.body.enabled;
+    if ('custom_name' in req.body) {
+      const cn = String(req.body.custom_name || '').trim();
+      row.custom_name = cn ? cn.slice(0, 200) : null;
+    }
+    const { data, error } = await db.from('smm_service_overrides')
+      .upsert(row, { onConflict: 'service_id' }).select().single();
+    if (error) throw error;
+    settingsCache = { at: 0, data: null };
+    res.json({ ok: true, override: data, note: 'Public site-এ ~৩০ সেকেন্ডের মধ্যে বদলে যাবে' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// Remove override entirely (back to auto price + enabled + original name)
+app.post('/api/admin/services/:id/reset', requireAdmin, async (req, res) => {
+  const { error } = await db.from('smm_service_overrides').delete().eq('service_id', String(req.params.id));
+  if (error) return res.status(500).json({ error: error.message });
+  settingsCache = { at: 0, data: null };
+  res.json({ ok: true });
 });
 
 app.get('/api/admin/upstream-balance', requireAdmin, async (req, res) => {
@@ -302,16 +399,57 @@ app.get('/api/admin/upstream-balance', requireAdmin, async (req, res) => {
   catch (err) { res.status(err.code === 'NO_API_KEY' ? 503 : 502).json({ error: err.message }); }
 });
 
-app.get('/api/admin/settings', requireAdmin, (req, res) => {
+app.get('/api/admin/settings', requireAdmin, async (req, res) => {
+  const st = await getSettings(true);
   res.json({
-    markup_percent: MARKUP_PERCENT,
-    usd_bdt_rate: USD_BDT_RATE,
-    bkash_number: BKASH_NUMBER,
+    markup_percent: st.markup_percent,
+    usd_bdt_rate: st.usd_bdt_rate,
+    bkash_number: st.bkash_number,
+    min_deposit: st.min_deposit,
+    settings_source: st.source,
+    db_ready: st.db_ready,
+    overrides_count: Object.keys(st.overrides).length,
     admin_emails: ADMIN_EMAILS,
     firebase_project: FIREBASE_PROJECT_ID,
     configured: { bdsmmpanel_api_key: !!BDSMM_API_KEY, supabase: !!db },
-    note: 'এগুলো server environment variable থেকে আসে। বদলাতে Vercel project (public panel + admin দুটোতেই) Environment Variables বদলে redeploy করো।',
+    note: st.db_ready
+      ? 'এখানে বদলালেই public site-এ ~৩০ সেকেন্ডের মধ্যে বদলে যাবে।'
+      : 'আগে Supabase SQL Editor-এ settings.sql চালাও, তারপর এখান থেকে সব বদলানো যাবে।',
   });
+});
+
+app.post('/api/admin/settings', requireAdmin, async (req, res) => {
+  try {
+    const st = await getSettings(true);
+    if (!st.db_ready) return res.status(503).json({ error: 'আগে Supabase-এ settings.sql চালাও' });
+    const rows = [];
+    const num = (key, min, max, label) => {
+      if (!(key in req.body)) return null;
+      const n = parseFloat(req.body[key]);
+      if (Number.isNaN(n) || n < min || n > max) return `${label} ${min}–${max}-এর মধ্যে হতে হবে`;
+      rows.push({ key, value: n, updated_at: new Date().toISOString() });
+      return null;
+    };
+    const err = num('markup_percent', 0, 1000, 'Markup %')
+      || num('usd_bdt_rate', 1, 10000, 'Dollar rate')
+      || num('min_deposit', 1, 1000000, 'Min deposit');
+    if (err) return res.status(400).json({ error: err });
+    if ('bkash_number' in req.body) {
+      const bk = String(req.body.bkash_number || '').trim();
+      if (!/^01[3-9]\d{8}$/.test(bk)) return res.status(400).json({ error: 'সঠিক bKash নম্বর দাও (01XXXXXXXXX)' });
+      rows.push({ key: 'bkash_number', value: bk, updated_at: new Date().toISOString() });
+    }
+    if (!rows.length) return res.status(400).json({ error: 'বদলানোর কিছু পাঠাও' });
+    const { error } = await db.from('smm_settings').upsert(rows, { onConflict: 'key' });
+    if (error) throw error;
+    settingsCache = { at: 0, data: null };
+    const fresh = await getSettings(true);
+    res.json({
+      ok: true, markup_percent: fresh.markup_percent, usd_bdt_rate: fresh.usd_bdt_rate,
+      bkash_number: fresh.bkash_number, min_deposit: fresh.min_deposit,
+      note: 'Public site-এ ~৩০ সেকেন্ডের মধ্যে বদলে যাবে',
+    });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));

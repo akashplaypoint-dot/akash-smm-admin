@@ -49,3 +49,9 @@ curl localhost:3000/api/health
 curl localhost:3000/api/admin/dashboard        # -> 401 (no login)
 ```
 Without env vars the UI loads but admin API returns 401/503 — that is expected.
+
+## Everything changeable (v2)
+Run `settings.sql` once in Supabase SQL Editor (same project as public site).
+Settings page: markup %, dollar rate, bKash number, min deposit.
+Services page: per-service price ৳/1000 (e.g. 1000 followers), enable/disable,
+custom name, reset to auto. Changes reach public site within ~30 seconds.
